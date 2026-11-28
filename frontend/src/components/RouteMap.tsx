@@ -6,7 +6,11 @@ import {
   type MapMouseEvent,
   NavigationControl,
   Popup,
+  setWorkerUrl,
 } from 'maplibre-gl';
+import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
+
+setWorkerUrl(maplibreWorkerUrl);
 import { CloudRain, Flame, Maximize2, Snowflake, Thermometer, Wind, X } from 'lucide-react';
 import type {
   AnalyzedRoute,
