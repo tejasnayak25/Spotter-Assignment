@@ -1,4 +1,3 @@
-import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import threading
@@ -10,7 +9,7 @@ OPEN_METEO_URL = 'https://api.open-meteo.com/v1/forecast'
 CM_TO_INCHES = 1.0 / 2.54
 CACHE_TTL_SECONDS = 1800  # 30 minutes
 BATCH_SIZE = 50
-MAX_RETRIES = 3
+MAX_RETRIES = 2
 
 
 class WeatherProviderError(Exception):
@@ -39,7 +38,7 @@ def grid_key(lat: float, lng: float) -> tuple[float, float]:
 
 
 class OpenMeteoClient:
-    """Batched, async, grid-cached Open-Meteo forecast client."""
+    """Batched, grid-cached Open-Meteo forecast client with bounded retries."""
 
     def __init__(self, ttl_seconds: int = CACHE_TTL_SECONDS) -> None:
         self._ttl = ttl_seconds
@@ -87,9 +86,9 @@ class OpenMeteoClient:
             temp_f=temps,
         )
 
-    async def _fetch_batch(
+    def _fetch_batch(
         self,
-        client: httpx.AsyncClient,
+        client: httpx.Client,
         keys: list[tuple[float, float]],
     ) -> list[tuple[tuple[float, float], LocationForecast]]:
         params = {
@@ -100,22 +99,23 @@ class OpenMeteoClient:
             'precipitation_unit': 'inch',
             'temperature_unit': 'fahrenheit',
             'timezone': 'UTC',
-            'forecast_days': '4',
+            'forecast_days': '3',
         }
+
         payload = None
         for attempt in range(MAX_RETRIES):
             try:
-                resp = await client.get(OPEN_METEO_URL, params=params)
+                resp = client.get(OPEN_METEO_URL, params=params)
                 if resp.status_code == 429 and attempt < MAX_RETRIES - 1:
                     retry_after = float(resp.headers.get('Retry-After', 0) or 0)
-                    await asyncio.sleep(max(retry_after, 1.0 * (2**attempt)))
+                    time.sleep(min(max(retry_after, 1.0), 1.5))
                     continue
                 resp.raise_for_status()
                 payload = resp.json()
                 break
             except httpx.TimeoutException as exc:
                 if attempt < MAX_RETRIES - 1:
-                    await asyncio.sleep(0.8 * (2**attempt))
+                    time.sleep(0.5)
                     continue
                 raise WeatherProviderError('Weather API request timed out.', status_code=504) from exc
             except httpx.HTTPError as exc:
@@ -144,7 +144,7 @@ class OpenMeteoClient:
             results.append((key, forecast))
         return results
 
-    async def _fetch_all_missing(
+    def _fetch_all_missing(
         self,
         missing_keys: list[tuple[float, float]],
     ) -> dict[tuple[float, float], LocationForecast]:
@@ -153,11 +153,11 @@ class OpenMeteoClient:
             for i in range(0, len(missing_keys), BATCH_SIZE)
         ]
         fetched: dict[tuple[float, float], LocationForecast] = {}
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        with httpx.Client(timeout=8.0) as client:
             for idx, batch in enumerate(batches):
                 if idx > 0:
-                    await asyncio.sleep(0.35)
-                pairs = await self._fetch_batch(client, batch)
+                    time.sleep(0.25)
+                pairs = self._fetch_batch(client, batch)
                 for key, forecast in pairs:
                     fetched[key] = forecast
         return fetched
@@ -167,8 +167,8 @@ class OpenMeteoClient:
         coordinates: Sequence[tuple[float, float]],
     ) -> dict[tuple[float, float], LocationForecast]:
         """
-        Fetch 4-day hourly forecasts for all (lat, lng) pairs, deduplicated by
-        0.1-degree grid and cached in memory.
+        Fetch 3-day hourly forecasts for all (lat, lng) pairs, deduplicated by
+        0.25-degree grid and cached in memory.
         """
         unique_keys = list(dict.fromkeys(grid_key(lat, lng) for lat, lng in coordinates))
         results: dict[tuple[float, float], LocationForecast] = {}
@@ -182,7 +182,7 @@ class OpenMeteoClient:
                 missing.append(key)
 
         if missing:
-            fetched = asyncio.run(self._fetch_all_missing(missing))
+            fetched = self._fetch_all_missing(missing)
             for key, forecast in fetched.items():
                 self._set_cached(key, forecast)
                 results[key] = forecast

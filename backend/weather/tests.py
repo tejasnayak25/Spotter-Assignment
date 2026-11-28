@@ -30,7 +30,7 @@ def test_open_meteo_client_uses_cache_on_repeat(monkeypatch):
     client = OpenMeteoClient(ttl_seconds=600)
     calls = 0
 
-    async def fake_fetch_all(missing):
+    def fake_fetch_all(missing):
         nonlocal calls
         calls += 1
         return {
