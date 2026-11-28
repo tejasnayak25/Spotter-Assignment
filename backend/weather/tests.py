@@ -5,7 +5,7 @@ from weather.client import CM_TO_INCHES, OpenMeteoClient, grid_key
 
 
 def test_grid_key_rounding():
-    assert grid_key(37.7749, -122.4194) == (37.8, -122.4)
+    assert grid_key(37.7749, -122.4194) == (37.75, -122.5)
 
 
 def test_open_meteo_parse_converts_snowfall_cm_to_inches():

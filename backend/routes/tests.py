@@ -83,7 +83,7 @@ def test_match_forecast_hour_index_handles_horizon():
 @pytest.mark.django_db
 def test_analyze_routes_endpoint_end_to_end(monkeypatch):
     from routes.providers import ExternalRoute
-    from weather.client import LocationForecast, weather_client
+    from weather.client import LocationForecast, grid_key, weather_client
 
     dep = datetime(2026, 11, 28, 8, 0, tzinfo=timezone.utc)
     hours = [dep + timedelta(hours=h) for h in range(49)]
@@ -112,7 +112,7 @@ def test_analyze_routes_endpoint_end_to_end(monkeypatch):
 
     def fake_fetch_forecasts(coords):
         return {
-            (round(lat, 1), round(lng, 1)): LocationForecast(
+            grid_key(lat, lng): LocationForecast(
                 timestamps=hours,
                 # Route 1 eastern detour (-121.4) has 46 mph wind; Route 2 & endpoints are calm
                 wind_mph=[46.0 if lng > -121.7 else 12.0 for _ in hours],

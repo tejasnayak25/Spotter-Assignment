@@ -8,8 +8,9 @@ import httpx
 
 OPEN_METEO_URL = 'https://api.open-meteo.com/v1/forecast'
 CM_TO_INCHES = 1.0 / 2.54
-CACHE_TTL_SECONDS = 900  # 15 minutes
+CACHE_TTL_SECONDS = 1800  # 30 minutes
 BATCH_SIZE = 50
+MAX_RETRIES = 3
 
 
 class WeatherProviderError(Exception):
@@ -33,8 +34,8 @@ class LocationForecast:
 
 
 def grid_key(lat: float, lng: float) -> tuple[float, float]:
-    """Round coordinates to a ~7-mile (0.1 deg) grid for deduplication & caching."""
-    return (round(lat, 1), round(lng, 1))
+    """Round coordinates to a 0.25-deg (~17 mi) grid matching NWP model resolution."""
+    return (round(lat * 4.0) / 4.0, round(lng * 4.0) / 4.0)
 
 
 class OpenMeteoClient:
@@ -101,14 +102,33 @@ class OpenMeteoClient:
             'timezone': 'UTC',
             'forecast_days': '4',
         }
-        try:
-            resp = await client.get(OPEN_METEO_URL, params=params)
-            resp.raise_for_status()
-            payload = resp.json()
-        except httpx.TimeoutException as exc:
-            raise WeatherProviderError('Weather API request timed out.', status_code=504) from exc
-        except httpx.HTTPError as exc:
-            raise WeatherProviderError(f'Weather API error: {exc}', status_code=502) from exc
+        payload = None
+        for attempt in range(MAX_RETRIES):
+            try:
+                resp = await client.get(OPEN_METEO_URL, params=params)
+                if resp.status_code == 429 and attempt < MAX_RETRIES - 1:
+                    retry_after = float(resp.headers.get('Retry-After', 0) or 0)
+                    await asyncio.sleep(max(retry_after, 1.0 * (2**attempt)))
+                    continue
+                resp.raise_for_status()
+                payload = resp.json()
+                break
+            except httpx.TimeoutException as exc:
+                if attempt < MAX_RETRIES - 1:
+                    await asyncio.sleep(0.8 * (2**attempt))
+                    continue
+                raise WeatherProviderError('Weather API request timed out.', status_code=504) from exc
+            except httpx.HTTPError as exc:
+                status = getattr(getattr(exc, 'response', None), 'status_code', 502)
+                if status == 429:
+                    raise WeatherProviderError(
+                        'Weather provider rate limit reached. Please wait a moment and try again.',
+                        status_code=429,
+                    ) from exc
+                raise WeatherProviderError(f'Weather API error: {exc}', status_code=502) from exc
+
+        if payload is None:
+            raise WeatherProviderError('Weather API did not return a response.', status_code=502)
 
         items = payload if isinstance(payload, list) else [payload]
         if len(items) != len(keys):
@@ -134,9 +154,10 @@ class OpenMeteoClient:
         ]
         fetched: dict[tuple[float, float], LocationForecast] = {}
         async with httpx.AsyncClient(timeout=15.0) as client:
-            tasks = [self._fetch_batch(client, batch) for batch in batches]
-            batch_results = await asyncio.gather(*tasks)
-            for pairs in batch_results:
+            for idx, batch in enumerate(batches):
+                if idx > 0:
+                    await asyncio.sleep(0.35)
+                pairs = await self._fetch_batch(client, batch)
                 for key, forecast in pairs:
                     fetched[key] = forecast
         return fetched
