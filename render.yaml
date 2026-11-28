@@ -3,7 +3,7 @@ services:
     name: spotter-weather-routing-api
     runtime: python
     rootDir: backend
-    buildCommand: pip install .
+    buildCommand: pip install -r requirements.txt
     startCommand: gunicorn config.wsgi:application --bind 0.0.0.0:$PORT --workers 2 --timeout 60
     envVars:
       - key: DJANGO_DEBUG
