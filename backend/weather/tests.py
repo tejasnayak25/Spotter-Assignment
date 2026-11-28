@@ -57,3 +57,27 @@ def test_open_meteo_client_uses_cache_on_repeat(monkeypatch):
     assert calls == 1
     assert len(res1) == 1
     assert res1 == res2
+
+
+def test_met_no_parser_converts_units():
+    raw = {
+        'properties': {
+            'timeseries': [
+                {
+                    'time': '2026-11-28T17:00:00Z',
+                    'data': {
+                        'instant': {'details': {'wind_speed': 10.0, 'air_temperature': 10.0}},
+                        'next_1_hours': {
+                            'summary': {'symbol_code': 'rain'},
+                            'details': {'precipitation_amount': 2.54},
+                        },
+                    },
+                }
+            ]
+        }
+    }
+    parsed = OpenMeteoClient._parse_met_no_location(raw)
+    assert parsed.wind_mph[0] == pytest.approx(22.37, abs=0.05)
+    assert parsed.temp_f[0] == pytest.approx(50.0, abs=0.1)
+    assert parsed.rain_in_hr[0] == pytest.approx(0.1, abs=0.005)
+    assert parsed.snow_in_hr[0] == 0.0

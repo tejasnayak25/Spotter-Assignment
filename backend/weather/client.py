@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import threading
@@ -6,7 +7,11 @@ from typing import Any, Sequence
 import httpx
 
 OPEN_METEO_URL = 'https://api.open-meteo.com/v1/forecast'
+MET_NO_URL = 'https://api.met.no/weatherapi/locationforecast/2.0/compact'
+MET_NO_HEADERS = {'User-Agent': 'SpotterWeatherRouting/1.0 (https://github.com/spotter)'}
 CM_TO_INCHES = 1.0 / 2.54
+MM_TO_INCHES = 1.0 / 25.4
+MPS_TO_MPH = 2.23694
 CACHE_TTL_SECONDS = 1800  # 30 minutes
 BATCH_SIZE = 50
 MAX_RETRIES = 2
@@ -86,6 +91,81 @@ class OpenMeteoClient:
             temp_f=temps,
         )
 
+    @staticmethod
+    def _parse_met_no_location(raw: dict[str, Any]) -> LocationForecast:
+        """Parse MET Norway Locationforecast 2.0 compact JSON into LocationForecast."""
+        series = (raw.get('properties') or {}).get('timeseries') or []
+        timestamps: list[datetime] = []
+        winds: list[float] = []
+        rains: list[float] = []
+        snows: list[float] = []
+        temps: list[float] = []
+
+        for entry in series:
+            raw_t = entry.get('time')
+            if not raw_t:
+                continue
+            ts = datetime.fromisoformat(raw_t.replace('Z', '+00:00')).astimezone(timezone.utc)
+            data = entry.get('data') or {}
+            instant = (data.get('instant') or {}).get('details') or {}
+            next_1h = data.get('next_1_hours') or {}
+            next_6h = data.get('next_6_hours') or {}
+
+            wind_mps = float(instant.get('wind_speed') or 0.0)
+            temp_c = float(instant.get('air_temperature') or 0.0)
+            precip_mm = float(
+                ((next_1h.get('details') or {}).get('precipitation_amount'))
+                or (((next_6h.get('details') or {}).get('precipitation_amount') or 0.0) / 6.0)
+                or 0.0
+            )
+            symbol = str((next_1h.get('summary') or {}).get('symbol_code') or '')
+            is_snow = 'snow' in symbol or temp_c <= 0.0
+
+            timestamps.append(ts)
+            winds.append(round(wind_mps * MPS_TO_MPH, 2))
+            temps.append(round(temp_c * 9.0 / 5.0 + 32.0, 1))
+            if is_snow:
+                rains.append(0.0)
+                # 10:1 snow-to-liquid ratio when converting liquid-equivalent mm to snow inches
+                snows.append(round(precip_mm * MM_TO_INCHES * 10.0, 4))
+            else:
+                rains.append(round(precip_mm * MM_TO_INCHES, 4))
+                snows.append(0.0)
+
+        return LocationForecast(
+            timestamps=timestamps,
+            wind_mph=winds,
+            rain_in_hr=rains,
+            snow_in_hr=snows,
+            temp_f=temps,
+        )
+
+    def _fetch_met_no_fallback(
+        self,
+        keys: list[tuple[float, float]],
+    ) -> list[tuple[tuple[float, float], LocationForecast]]:
+        """Fallback to MET Norway (global, no shared-IP rate block) when Open-Meteo 429s."""
+        def fetch_one(client: httpx.Client, key: tuple[float, float]):
+            resp = client.get(
+                MET_NO_URL,
+                params={'lat': key[0], 'lon': key[1]},
+                headers=MET_NO_HEADERS,
+            )
+            resp.raise_for_status()
+            forecast = self._parse_met_no_location(resp.json())
+            self._set_cached(key, forecast)
+            return (key, forecast)
+
+        try:
+            with httpx.Client(timeout=8.0) as client:
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    return list(pool.map(lambda k: fetch_one(client, k), keys))
+        except httpx.HTTPError as exc:
+            raise WeatherProviderError(
+                'Weather services are temporarily unavailable. Please try again shortly.',
+                status_code=503,
+            ) from exc
+
     def _fetch_batch(
         self,
         client: httpx.Client,
@@ -117,18 +197,15 @@ class OpenMeteoClient:
                 if attempt < MAX_RETRIES - 1:
                     time.sleep(0.5)
                     continue
-                raise WeatherProviderError('Weather API request timed out.', status_code=504) from exc
+                return self._fetch_met_no_fallback(keys)
             except httpx.HTTPError as exc:
                 status = getattr(getattr(exc, 'response', None), 'status_code', 502)
-                if status == 429:
-                    raise WeatherProviderError(
-                        'Weather provider rate limit reached. Please wait a moment and try again.',
-                        status_code=429,
-                    ) from exc
+                if status == 429 or status >= 500:
+                    return self._fetch_met_no_fallback(keys)
                 raise WeatherProviderError(f'Weather API error: {exc}', status_code=502) from exc
 
         if payload is None:
-            raise WeatherProviderError('Weather API did not return a response.', status_code=502)
+            return self._fetch_met_no_fallback(keys)
 
         items = payload if isinstance(payload, list) else [payload]
         if len(items) != len(keys):
